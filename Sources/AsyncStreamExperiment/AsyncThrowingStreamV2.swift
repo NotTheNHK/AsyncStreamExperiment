@@ -80,6 +80,36 @@ public struct AsyncThrowingStreamV2<Element, Failure: Error> {
   }
 
   public init(
+    _ elementType: Element.Type = Element.self,
+    _ failureType: Failure.Type = Failure.self,
+    bufferingPolicy limit: Continuation.BufferingPolicy = .unbounded,
+    _ build: (Continuation) -> Void
+  ) {
+    let storage: Storage = .init(
+      bufferingPolicy: limit.asStorageBufferingPolicy()
+    )
+    context = _Context(storage: storage, produce: storage.next)
+    build(Continuation(storage: storage))
+  }
+
+  public init(
+    unfolding produce: nonisolated(nonsending) @escaping @Sendable () async throws(Failure) -> Element?,
+    onCancel: sending (() -> Void)? = nil
+  ) where Failure == Error {
+    let _unfoldingStorage = _UnfoldingStorage(
+      produce: produce,
+      onCancel: onCancel)
+
+    self.context = _Context { () throws(Failure) in
+      return try await withTaskCancellationHandler { () throws(Failure) in
+        return try await _unfoldingStorage.next()
+      } onCancel: {
+        _unfoldingStorage.terminate()
+      }
+    }
+  }
+
+  public init(
     unfolding produce: nonisolated(nonsending) @escaping @Sendable () async throws(Failure) -> Element?,
     onCancel: sending (() -> Void)? = nil
   ) {
@@ -130,6 +160,19 @@ extension AsyncThrowingStreamV2.Continuation {
   }
 
   @discardableResult
+  public func yield(
+    with result: __shared sending Result<Element, Failure>
+  ) -> YieldResult {
+    switch result {
+    case .success(let val):
+      return storage.yield(val).asStreamYieldResult()
+    case .failure(let err):
+      storage.terminate(.finished(err))
+      return .terminated
+    }
+  }
+
+  @discardableResult
   public func yield() -> YieldResult where Element == Void {
     storage.yield(()).asStreamYieldResult()
   }
@@ -141,6 +184,16 @@ extension AsyncThrowingStreamV2 {
     throwing failureType: Failure.Type = Failure.self,
     bufferingPolicy limit: Continuation.BufferingPolicy = .unbounded
   ) -> (stream: AsyncThrowingStreamV2<Element, Failure>, continuation: AsyncThrowingStreamV2<Element, Failure>.Continuation) where Failure == Error {
+    var continuation: AsyncThrowingStreamV2<Element, Failure>.Continuation!
+    let stream = AsyncThrowingStreamV2<Element, Failure>(bufferingPolicy: limit) { continuation = $0 }
+    return (stream: stream, continuation: continuation!)
+  }
+
+  public static func makeStream(
+    of elementType: Element.Type = Element.self,
+    throwing failureType: Failure.Type = Failure.self,
+    bufferingPolicy limit: Continuation.BufferingPolicy = .unbounded
+  ) -> (stream: AsyncThrowingStreamV2<Element, Failure>, continuation: AsyncThrowingStreamV2<Element, Failure>.Continuation) {
     var continuation: AsyncThrowingStreamV2<Element, Failure>.Continuation!
     let stream = AsyncThrowingStreamV2<Element, Failure>(bufferingPolicy: limit) { continuation = $0 }
     return (stream: stream, continuation: continuation!)

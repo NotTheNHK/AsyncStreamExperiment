@@ -4,23 +4,23 @@ import Darwin
 
 func _lockWordCount() -> Int {
   let sz =
-  MemoryLayout<os_unfair_lock>.size / MemoryLayout<UnsafeRawPointer>.size
+  unsafe MemoryLayout<os_unfair_lock>.size / MemoryLayout<UnsafeRawPointer>.size
   return max(sz, 1)
 }
 
 func _lockInit(_ ptr: UnsafeRawPointer) {
-  UnsafeMutableRawPointer(mutating: ptr)
+  unsafe UnsafeMutableRawPointer(mutating: ptr)
     .assumingMemoryBound(to: os_unfair_lock.self)
     .initialize(to: os_unfair_lock())
 }
 
 func _lock(_ ptr: UnsafeRawPointer) {
-  os_unfair_lock_lock(UnsafeMutableRawPointer(mutating: ptr)
+  unsafe os_unfair_lock_lock(UnsafeMutableRawPointer(mutating: ptr)
     .assumingMemoryBound(to: os_unfair_lock.self))
 }
 
 func _unlock(_ ptr: UnsafeRawPointer) {
-  os_unfair_lock_unlock(UnsafeMutableRawPointer(mutating: ptr)
+  unsafe os_unfair_lock_unlock(UnsafeMutableRawPointer(mutating: ptr)
     .assumingMemoryBound(to: os_unfair_lock.self))
 }
 
@@ -177,8 +177,8 @@ internal final class _AsyncStreamStorage<
     enum YieldAction: ~Copyable {
       case resume(
         consumer: Consumer,
-        element: Element,
-        yieldResult: Continuation.YieldResult
+        element: Disconnected<Element>,
+        yieldResult: Disconnected<Continuation.YieldResult>
       )
 
       case none(yieldResult: Continuation.YieldResult)
@@ -383,15 +383,15 @@ extension _AsyncStreamStorage.StateMachine {
       case .unbounded:
         return unsafe .resume(
           consumer: consumer,
-          element: value,
-          yieldResult: .enqueued(remaining: .max)
+          element: Disconnected(value),
+          yieldResult: Disconnected(.enqueued(remaining: .max))
         )
 
       case .bufferingOldest(let limit), .bufferingNewest(let limit):
         return unsafe .resume(
           consumer: consumer,
-          element: value,
-          yieldResult: .enqueued(remaining: limit)
+          element: Disconnected(value),
+          yieldResult: Disconnected(.enqueued(remaining: limit))
         )
       }
 
@@ -614,9 +614,9 @@ extension _AsyncStreamStorage {
     unsafe _unlock(self.lock)
 
     switch unsafe consume action {
-    case .resume(let consumer, let element, let yieldResult):
-      unsafe consumer.resume(returning: .success(element))
-      return yieldResult
+    case .resume(let consumer, let disconnectedElement, let disconnectedYieldResult):
+      unsafe consumer.resume(returning: .success(disconnectedElement.consume()))
+      return disconnectedYieldResult.consume()
 
     case .none(let yieldResult):
       return yieldResult
@@ -784,5 +784,42 @@ extension _UnfoldingStorage {
     defer { unsafe _unlock(self.lock) }
 
     return body(&self.state)
+  }
+}
+
+struct Disconnected<Value: ~Copyable>: ~Copyable, Sendable {
+  private nonisolated(unsafe) var _value: Value
+
+  init(_ value: consuming sending Value) {
+    unsafe self._value = value
+  }
+
+  consuming func consume() -> sending Value {
+    let value = unsafe consume _value
+    return value
+  }
+
+  @discardableResult
+  mutating func exchange(
+    newValue: consuming sending Value
+  ) -> sending Value {
+    let old = unsafe consume _value
+    self = Disconnected(newValue)
+    return old
+  }
+
+  mutating func withValue<Return: ~Copyable, Failure>(
+    body: (inout sending Value) throws(Failure) -> Return
+  ) throws(Failure) -> Return {
+    var value = unsafe consume _value
+    let result: Return
+    do throws(Failure) {
+      result = try body(&value)
+    } catch {
+      self = Disconnected(value)
+      throw error
+    }
+    self = Disconnected(value)
+    return result
   }
 }

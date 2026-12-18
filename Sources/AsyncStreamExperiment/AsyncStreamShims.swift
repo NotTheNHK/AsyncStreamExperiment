@@ -1,10 +1,10 @@
 
 internal final class OnTerminationBox<
   Element, Failure: Error, Termination
-> {
+>: Sendable {
   typealias Storage = _AsyncStreamStorage<Element, Failure, Termination>
   typealias OnTermination = @Sendable (Termination) -> Void
-  typealias Map = (Storage.Continuation.Termination) -> Termination
+  typealias Map = @Sendable (Storage.Continuation.Termination) -> Termination
 
   let onTermination: OnTermination
   let map: Map

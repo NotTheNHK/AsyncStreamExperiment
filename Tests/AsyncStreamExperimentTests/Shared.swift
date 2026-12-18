@@ -3,12 +3,49 @@ import Testing
 import AsyncStreamExperiment
 
 struct SomeError: Error, Hashable {
-  var value = Int.random(in: 0..<100)
+  var value = 0
 }
 
 
+extension AsyncStreamV2.Continuation.YieldResult: Equatable where Element: Equatable {
+  public static func == (lhs: AsyncStreamV2.Continuation.YieldResult, rhs: AsyncStreamV2.Continuation.YieldResult) -> Bool {
+    switch (lhs, rhs) {
+    case (.enqueued(let lhs), .enqueued(let rhs)): lhs == rhs
+    case (.dropped(let lhs), .dropped(let rhs)): lhs == rhs
+    case (.terminated, .terminated): true
+    default: false
+    }
+  }
 
+  func isEquivalent(to other: Self) -> Bool {
+    switch (self, other) {
+    case (.enqueued(let lhs), .enqueued(let rhs)): lhs == rhs
+    case (.dropped(let lhs), .dropped(let rhs)): lhs == rhs
+    case (.terminated, .terminated): true
+    default: false
+    }
+  }
+}
 
+extension AsyncThrowingStreamV2.Continuation.YieldResult: Equatable where Element: Equatable {
+  public static func == (lhs: AsyncThrowingStreamV2.Continuation.YieldResult, rhs: AsyncThrowingStreamV2.Continuation.YieldResult) -> Bool {
+    switch (lhs, rhs) {
+    case (.enqueued(let lhs), .enqueued(let rhs)): lhs == rhs
+    case (.dropped(let lhs), .dropped(let rhs)): lhs == rhs
+    case (.terminated, .terminated): true
+    default: false
+    }
+  }
+
+  func isEquivalent(to other: Self) -> Bool {
+    switch (self, other) {
+    case (.enqueued(let lhs), .enqueued(let rhs)): lhs == rhs
+    case (.dropped(let lhs), .dropped(let rhs)): lhs == rhs
+    case (.terminated, .terminated): true
+    default: false
+    }
+  }
+}
 
 
 struct Check {
@@ -50,7 +87,7 @@ struct Check {
         Issue.record("Wrong Value!")
       }
     }
-    
+
     continuation.finish()
 
     var streamCount = 1
@@ -68,14 +105,14 @@ struct CheckPrint {
     let (stream, continuation) = AsyncStream.makeStream(of: Int.self, bufferingPolicy: .bufferingNewest(10))
 
     for element in 1...10 {
-        print(continuation.yield(element))
+      print(continuation.yield(element))
     }
 
     print(continuation.yield(11))
     print(continuation.finish())
 
     for await element in stream {
-        print(element)
+      print(element)
     }
   }
 
@@ -83,27 +120,19 @@ struct CheckPrint {
     let (stream, continuation) = AsyncStreamV2.makeStream(of: Int.self, bufferingPolicy: .bufferingNewest(10))
 
     for element in 1...10 {
-        print(continuation.yield(element))
+      print(continuation.yield(element))
     }
 
     print(continuation.yield(11))
     print(continuation.finish())
 
     for await element in stream {
-        print(element)
+      print(element)
     }
   }
 }
 
-
-
-
-
-
-
-
-
-func f(stream: AsyncStream<Result<Int, SomeError>>) async throws(SomeError) {
+func resultStream(stream: AsyncStream<Result<Int, SomeError>>) async throws(SomeError) {
   for await result in stream {
     switch result {
     case .success(let value):
@@ -114,7 +143,7 @@ func f(stream: AsyncStream<Result<Int, SomeError>>) async throws(SomeError) {
   }
 }
 
-@Test func fff() async throws {
+@Test func throwsWhenStreamEmitsFailureResult() async throws {
   let stream = AsyncStream<Result<Int, SomeError>> { continuation in
     continuation.yield(.success(1))
     continuation.yield(.success(2))
@@ -125,7 +154,7 @@ func f(stream: AsyncStream<Result<Int, SomeError>>) async throws(SomeError) {
   }
 
   await #expect(throws: SomeError.self) {
-    try await f(stream: stream)
+    try await resultStream(stream: stream)
   }
 
   var iterator = stream.makeAsyncIterator()
@@ -145,7 +174,7 @@ struct UnfoldingTests {
       return count
     }
 
-    let iterator = stream.makeAsyncIterator()
+    var iterator = stream.makeAsyncIterator()
 
     #expect(await iterator.next() == 1)
     #expect(await iterator.next() == 2)
@@ -160,7 +189,7 @@ struct UnfoldingTests {
       return count
     }
 
-    let iterator = stream.makeAsyncIterator()
+    var iterator = stream.makeAsyncIterator()
 
     #expect(try await iterator.next() == 1)
     #expect(try await iterator.next() == 2)
@@ -178,7 +207,7 @@ struct UnfoldingTests {
       return count
     }
 
-    let iterator = stream.makeAsyncIterator()
+    var iterator = stream.makeAsyncIterator()
 
     #expect(await iterator.next() == 1)
     #expect(await iterator.next() == nil)
@@ -196,7 +225,7 @@ struct UnfoldingTests {
       return count
     }
 
-    let iterator = stream.makeAsyncIterator()
+    var iterator = stream.makeAsyncIterator()
 
     #expect(try await iterator.next() == 1)
     #expect(try await iterator.next() == nil)
@@ -204,37 +233,41 @@ struct UnfoldingTests {
   }
 
   @Test func terminateByTaskCancellation() async throws {
-    await confirmation { confirm in
-      let stream = AsyncStreamV2<String> {
-        return "Hello, World!"
-      } onCancel: {
-        confirm()
+    await Task {
+      await confirmation { confirm in
+        let stream = AsyncStreamV2<String> {
+          return "Hello, World!"
+        } onCancel: {
+          confirm()
+        }
+
+        var iterator = stream.makeAsyncIterator()
+
+        withUnsafeCurrentTask { $0?.cancel() }
+
+        #expect(await iterator.next() == nil)
+        #expect(await iterator.next() == nil)
       }
-
-      let iterator = stream.makeAsyncIterator()
-
-      withUnsafeCurrentTask { $0?.cancel() }
-
-      #expect(await iterator.next() == nil)
-      #expect(await iterator.next() == nil)
-    }
+    }.value
   }
 
   @Test func terminateByTaskCancellationThrowing() async throws {
-    try await confirmation { confirm in
-      let stream = AsyncThrowingStreamV2<String, Error> {
-        return "Hello, World!"
-      } onCancel: {
-        confirm()
+    try await Task {
+      try await confirmation { confirm in
+        let stream = AsyncThrowingStreamV2<String, Error> {
+          return "Hello, World!"
+        } onCancel: {
+          confirm()
+        }
+
+        var iterator = stream.makeAsyncIterator()
+
+        withUnsafeCurrentTask { $0?.cancel() }
+
+        try #expect(await iterator.next() == nil)
+        try #expect(await iterator.next() == nil)
       }
-
-      let iterator = stream.makeAsyncIterator()
-
-      withUnsafeCurrentTask { $0?.cancel() }
-
-      try #expect(await iterator.next() == nil)
-      try #expect(await iterator.next() == nil)
-    }
+    }.value
   }
 
   @Test func terminateThrowing() async throws {
@@ -242,7 +275,7 @@ struct UnfoldingTests {
       throw SomeError()
     }
 
-    let iterator = stream.makeAsyncIterator()
+    var iterator = stream.makeAsyncIterator()
 
     await #expect(throws: SomeError.self) {
       try await iterator.next()
@@ -257,55 +290,3 @@ struct UnfoldingTests {
     }
   }
 }
-
-/*
- @Test("unfolding closure inherits callers executor") // Future test
- func unfoldingClosureInheritsCallersExecutor() async throws { // TODO: How can we model this?
- final class E: SerialExecutor {
- nonisolated(unsafe) var confirmCount = 0
-
- func enqueue(_ job: consuming ExecutorJob) {
- print("\nStart Work on 'E'")
- job.runSynchronously(on: asUnownedSerialExecutor())
- confirmCount += 1
- print("Finish Work on 'E'\n")
- }
- }
-
- actor A {
- private let e = E()
-
- nonisolated var confirmCount: Int {
- e.confirmCount
- }
-
- nonisolated var unownedExecutor: UnownedSerialExecutor {
- e.asUnownedSerialExecutor()
- }
-
- func work() async throws {
- print(1)
-
- let stream = AsyncThrowingStreamV2<Void, Never> {
- print(3)
-
- await Task.yield()
-
- print(4)
-
- return nil
- }
-
- print(2)
-
- for try await _ in stream {}
- }
- }
-
- let a = A()
-
- try await a.work()
-
- #expect(a.confirmCount == 2)
- }
- */
