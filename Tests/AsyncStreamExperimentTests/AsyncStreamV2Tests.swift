@@ -29,7 +29,7 @@ struct AsyncStreamV2Tests {
 
 	@Test("unfolding init: basic")
 	func unfoldingBasic() async throws {
-    var counter = 0
+    nonisolated(unsafe) var counter = 0
 
 		let stream = AsyncStreamV2<Int>(unfolding: {
 			counter += 1
@@ -50,7 +50,7 @@ struct AsyncStreamV2Tests {
 	@Test("unfolding init: onCancel called when task is cancelled")
 	func unfoldingOnCancelCalledWhenTaskIsCancelled() async throws {
 		await confirmation { confirm in
-			var counter = 0
+      nonisolated(unsafe) var counter = 0
 
 			let stream = AsyncStreamV2(
 				unfolding: {
