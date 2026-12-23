@@ -124,7 +124,7 @@ internal final class _AsyncStreamStorage<
 
   struct StateMachine: ~Copyable {
     typealias Buffer = UniqueDeque<Disconnected<Element>>
-    typealias Consumer = Swift.Continuation<Result<Element?, Failure>, Never>
+    typealias Consumer = Swift.Continuation<Element?, Failure>
     typealias Consumers = UniqueDeque<Consumer>
     typealias TerminationReason = Continuation.Termination
     typealias TerminationHandler = OnTerminationBox<Element, Failure, OnTermination>
@@ -609,7 +609,7 @@ extension _AsyncStreamStorage {
 
     switch consume action {
     case .resume(let consumer, let disconnectedElement, let disconnectedYieldResult):
-      consumer.resume(returning: .success(disconnectedElement.consume()))
+      consumer.resume(returning: disconnectedElement.consume())
       return disconnectedYieldResult.consume()
 
     case .none(let yieldResult):
@@ -625,10 +625,10 @@ extension _AsyncStreamStorage {
 
     switch consume action {
     case .resume(let consumer, let element):
-      consumer.resume(returning: .success(element))
+      consumer.resume(returning: element)
 
     case .throw(let consumer, let failure):
-      consumer.resume(returning: .failure(failure))
+      consumer.resume(throwing: failure)
 
     case .none:
       return
@@ -636,13 +636,13 @@ extension _AsyncStreamStorage {
   }
 
   nonisolated(nonsending) func next() async throws(Failure) -> sending Element? {
-    return try await withTaskCancellationHandler {
-      return await withContinuation { consumer in
+    return try await withTaskCancellationHandler { () throws(Failure) in
+      return try await withContinuation(throwing: Failure.self) { consumer in
         self.next(consumer)
       }
     } onCancel: {
       self.terminate(.cancelled)
-    }.get()
+    }
   }
 
   func terminate(_ terminationReason: Continuation.Termination) {
@@ -664,11 +664,11 @@ extension _AsyncStreamStorage {
     case .resume(var consumers, let failure):
       if let failure {
         let consumer = consumers.removeFirst()
-        consumer.resume(returning: .failure(failure))
+        consumer.resume(throwing: failure)
       }
 
       while let consumer = consumers.popFirst() {
-        consumer.resume(returning: .success(nil))
+        consumer.resume(returning: nil)
       }
 
     case .none:
@@ -727,7 +727,7 @@ extension _UnfoldingStorage {
 
     guard
       case .producing(let produce, _) = state
-        else { return nil }
+    else { return nil }
 
     do {
       switch try await produce() {
