@@ -1,5 +1,6 @@
 
-import Collections
+import DequeModule
+import Synchronization
 import Darwin
 
 func _lockWordCount() -> Int {
@@ -121,15 +122,13 @@ internal final class _AsyncStreamStorage<
     }
   }
 
-  @safe
   struct StateMachine: ~Copyable {
-    typealias Buffer = Deque<Element>
-    typealias Consumer = UnsafeContinuation<Result<Element?, Failure>, Never> // TODO: Switch to ~Copyable Continuation
-    typealias Consumers = Deque<Consumer> // TODO: Switch to UniqueDeque
+    typealias Buffer = UniqueDeque<Disconnected<Element>>
+    typealias Consumer = Swift.Continuation<Result<Element?, Failure>, Never>
+    typealias Consumers = UniqueDeque<Consumer>
     typealias TerminationReason = Continuation.Termination
     typealias TerminationHandler = OnTerminationBox<Element, Failure, OnTermination>
 
-    @unsafe
     enum State: ~Copyable {
       struct Idle: ~Copyable {
         var buffer: Buffer
@@ -137,7 +136,6 @@ internal final class _AsyncStreamStorage<
         var terminationHandler: TerminationHandler?
       }
 
-      @unsafe
       struct Waiting: ~Copyable {
         var consumers: Consumers
         let bufferingPolicy: Continuation.BufferingPolicy
@@ -150,7 +148,6 @@ internal final class _AsyncStreamStorage<
         var terminationHandler: TerminationHandler? // TODO: Remove this in a follow-up PR
       }
 
-      @unsafe
       struct Terminating: ~Copyable {
         var consumers: Consumers
         var terminationReason: TerminationReason
@@ -173,7 +170,6 @@ internal final class _AsyncStreamStorage<
       case terminated(Terminated)
     }
 
-    @unsafe
     enum YieldAction: ~Copyable {
       case resume(
         consumer: Consumer,
@@ -184,7 +180,6 @@ internal final class _AsyncStreamStorage<
       case none(yieldResult: Continuation.YieldResult)
     }
 
-    @unsafe
     enum NextAction: ~Copyable {
       case resume(
         consumer: Consumer,
@@ -205,7 +200,6 @@ internal final class _AsyncStreamStorage<
       case none
     }
 
-    @unsafe
     enum FinalizeAction: ~Copyable {
       case resume(
         consumers: Consumers,
@@ -218,30 +212,27 @@ internal final class _AsyncStreamStorage<
     private var state: State
 
     init(state: consuming State) {
-      unsafe self.state = unsafe state
+      self.state = state
     }
 
     init(bufferingPolicy: Continuation.BufferingPolicy) {
-      unsafe self.state = unsafe .idle(.init(
-        buffer: [],
+      self.state = .idle(.init(
+        buffer: Buffer(),
         bufferingPolicy: bufferingPolicy
       ))
     }
   }
 
-  private let lock: UnsafeRawPointer
-  private var stateMachine: StateMachine
+  private let stateMachine: Mutex<StateMachine>
 
   init(bufferingPolicy: Continuation.BufferingPolicy) {
-    unsafe self.lock = _lockCreate()
-    self.stateMachine = StateMachine(
+    self.stateMachine = Mutex(StateMachine(
       bufferingPolicy: bufferingPolicy
-    )
+    ))
   }
 
   deinit {
     self.terminate(.cancelled)
-    unsafe self.lock.deallocate()
   }
 }
 
@@ -267,18 +258,18 @@ extension _AsyncStreamStorage.StateMachine {
   }
 
   func getOnTermination() -> TerminationHandler? {
-    switch unsafe self.state { // TODO: Return a TerminationHandler only in certain states
+    switch self.state {
     case .idle(let idle):
       return idle.terminationHandler
 
     case .waiting(let waiting):
-      return unsafe waiting.terminationHandler
+      return waiting.terminationHandler
 
     case .draining(let draining):
       return draining.terminationHandler
 
     case .terminating(let terminating):
-      return unsafe terminating.terminationHandler
+      return terminating.terminationHandler
 
     case .terminated(let terminated):
       return terminated.terminationHandler
@@ -288,55 +279,55 @@ extension _AsyncStreamStorage.StateMachine {
   mutating func setOnTermination(_ newValue: consuming TerminationHandler?) -> TerminationHandler? {
     let previous: TerminationHandler?
 
-    switch unsafe consume self.state { // TODO: Set a TerminationHandler only in certain states
+    switch consume self.state {
     case .idle(var idle):
       previous = idle.terminationHandler
       idle.terminationHandler = newValue
-      unsafe self = .init(state: .idle(idle))
+      self = .init(state: .idle(idle))
 
     case .waiting(var waiting):
-      previous = unsafe waiting.terminationHandler
-      unsafe waiting.terminationHandler = newValue
-      unsafe self = .init(state: .waiting(waiting))
+      previous = waiting.terminationHandler
+      waiting.terminationHandler = newValue
+      self = .init(state: .waiting(waiting))
 
     case .draining(var draining):
       previous = draining.terminationHandler
       draining.terminationHandler = newValue
-      unsafe self = .init(state: .draining(draining))
+      self = .init(state: .draining(draining))
 
     case .terminating(var terminating):
-      previous = unsafe terminating.terminationHandler
-      unsafe terminating.terminationHandler = newValue
-      unsafe self = .init(state: .terminating(terminating))
+      previous = terminating.terminationHandler
+      terminating.terminationHandler = newValue
+      self = .init(state: .terminating(terminating))
 
     case .terminated(var terminated):
       previous = terminated.terminationHandler
       terminated.terminationHandler = newValue
-      unsafe self = .init(state: .terminated(terminated))
+      self = .init(state: .terminated(terminated))
     }
 
     return previous
   }
 
   mutating func yield(_ value: consuming sending Element) -> YieldAction {
-    switch unsafe consume self.state {
+    switch consume self.state {
     case .idle(var idle):
       switch idle.bufferingPolicy {
       case .unbounded:
-        idle.buffer.append(value)
-        unsafe self = .init(state: .idle(idle))
-        return unsafe .none(yieldResult: .enqueued(remaining: .max))
+        idle.buffer.append(Disconnected(value))
+        self = .init(state: .idle(idle))
+        return .none(yieldResult: .enqueued(remaining: .max))
 
       case .bufferingOldest(let limit):
         if idle.buffer.count < limit {
-          idle.buffer.append(value)
+          idle.buffer.append(Disconnected(value))
           let count = idle.buffer.count
-          unsafe self = .init(state: .idle(idle))
-          return unsafe .none(yieldResult: .enqueued(remaining: limit - count))
+          self = .init(state: .idle(idle))
+          return .none(yieldResult: .enqueued(remaining: limit - count))
 
         } else {
-          unsafe self = .init(state: .idle(idle))
-          return unsafe .none(yieldResult: .dropped(value))
+          self = .init(state: .idle(idle))
+          return .none(yieldResult: .dropped(value))
         }
 
       case .bufferingNewest(let limit):
@@ -347,36 +338,36 @@ extension _AsyncStreamStorage.StateMachine {
 
         switch decision {
         case .append:
-          idle.buffer.append(value)
+          idle.buffer.append(Disconnected(value))
           let count = idle.buffer.count
-          unsafe self = .init(state: .idle(idle))
-          return unsafe .none(yieldResult: .enqueued(remaining: limit - count))
+          self = .init(state: .idle(idle))
+          return .none(yieldResult: .enqueued(remaining: limit - count))
 
         case .dropOldestValue:
-          let droppedValue = idle.buffer.removeFirst()
-          idle.buffer.append(value)
-          unsafe self = .init(state: .idle(idle))
-          return unsafe .none(yieldResult: .dropped(droppedValue))
+          let droppedValue = idle.buffer.removeFirst().consume()
+          idle.buffer.append(Disconnected(value))
+          self = .init(state: .idle(idle))
+          return .none(yieldResult: .dropped(droppedValue))
 
         case .dropNewValue:
-          unsafe self = .init(state: .idle(idle))
-          return unsafe .none(yieldResult: .dropped(value))
+          self = .init(state: .idle(idle))
+          return .none(yieldResult: .dropped(value))
         }
       }
 
     case .waiting(var waiting):
-      let bufferingPolicy = unsafe waiting.bufferingPolicy
-      let consumer = unsafe waiting.consumers.removeFirst()
+      let bufferingPolicy = waiting.bufferingPolicy
+      let consumer = waiting.consumers.removeFirst()
 
-      if unsafe waiting.consumers.isEmpty {
-        unsafe self = .init(state: .idle(.init(
-          buffer: [],
+      if waiting.consumers.isEmpty {
+        self = .init(state: .idle(.init(
+          buffer: .init(),
           bufferingPolicy: waiting.bufferingPolicy,
           terminationHandler: waiting.terminationHandler.take()
         )))
 
       } else {
-        unsafe self = .init(state: .waiting(waiting))
+        self = .init(state: .waiting(waiting))
       }
 
       switch bufferingPolicy {
@@ -396,77 +387,79 @@ extension _AsyncStreamStorage.StateMachine {
       }
 
     case .draining(let draining):
-      unsafe self = .init(state: .draining(draining))
-      return unsafe .none(yieldResult: .terminated)
+      self = .init(state: .draining(draining))
+      return .none(yieldResult: .terminated)
 
     case .terminating(let terminating):
-      unsafe self = .init(state: .terminating(terminating))
-      return unsafe .none(yieldResult: .terminated)
+      self = .init(state: .terminating(terminating))
+      return .none(yieldResult: .terminated)
 
     case .terminated(let terminated):
-      unsafe self = .init(state: .terminated(terminated))
-      return unsafe .none(yieldResult: .terminated)
+      self = .init(state: .terminated(terminated))
+      return .none(yieldResult: .terminated)
     }
   }
 
-  mutating func next(_ consumer: consuming Consumer) -> NextAction {
-    switch unsafe consume self.state {
+  mutating func next(_ consumer: consuming Consumer) -> sending NextAction {
+    switch consume self.state {
     case .idle(var idle):
       if idle.buffer.isEmpty {
-        unsafe self = .init(state: .waiting(.init(
-          consumers: [consumer],
+        var consumers = Consumers()
+        consumers.append(consumer)
+        self = .init(state: .waiting(.init(
+          consumers: consumers,
           bufferingPolicy: idle.bufferingPolicy,
           terminationHandler: idle.terminationHandler.take()
         )))
-        return unsafe .none
+        return .none
 
       } else {
         let element = idle.buffer.removeFirst()
-        unsafe self = .init(state: .idle(idle))
+        self = .init(state: .idle(idle))
         return unsafe .resume(
           consumer: consumer,
-          element: element
+          element: element.consume()
         )
       }
 
     case .waiting(var waiting):
-      unsafe waiting.consumers.append(consumer)
-      unsafe self = .init(state: .waiting(waiting))
-      return unsafe .none
+      waiting.consumers.append(consumer)
+      self = .init(state: .waiting(waiting))
+      return .none
 
     case .draining(var draining):
       let element = draining.buffer.removeFirst()
 
       switch draining.terminationReason {
       case .finished(let failure) where draining.buffer.isEmpty:
-        unsafe self = .init(state: .terminated(.init(
+        self = .init(state: .terminated(.init(
           failure: failure,
           terminationHandler: draining.terminationHandler.take()
         )))
 
       case .cancelled where draining.buffer.isEmpty:
-        unsafe self = .init(state: .terminating(.init(
-          consumers: [],
+        self = .init(state: .terminating(.init(
+          consumers: Consumers(),
           terminationReason: draining.terminationReason,
           terminationHandler: draining.terminationHandler.take()
         )))
 
       default:
-        unsafe self = .init(state: .draining(draining))
+        self = .init(state: .draining(draining))
       }
 
       return unsafe .resume(
         consumer: consumer,
-        element: element
+        element: element.consume()
       )
 
     case .terminating(var terminating):
-      unsafe terminating.consumers.append(consumer)
-      unsafe self = .init(state: .terminating(terminating))
-      return unsafe .none
+      terminating.consumers.append(consumer)
+      self = .init(state: .terminating(terminating))
+      return .none
 
     case .terminated(let terminated):
-      unsafe self = .init(state: .terminated(.init()))
+      self = .init(state: .terminated(.init()))
 
       switch terminated.failure {
       case .some(let failure):
@@ -484,23 +477,23 @@ extension _AsyncStreamStorage.StateMachine {
     }
   }
 
-  mutating func terminate(_ terminationReason: TerminationReason) -> TerminateAction {
-    switch unsafe consume self.state {
+  mutating func terminate(_ terminationReason: TerminationReason) -> sending TerminateAction {
+    switch consume self.state {
     case .idle(var idle):
       switch terminationReason {
       case .finished(let failure) where idle.buffer.isEmpty:
-        unsafe self = .init(state: .terminated(.init(
+        self = .init(state: .terminated(.init(
           failure: failure
         )))
 
       case .cancelled where idle.buffer.isEmpty:
-        unsafe self = .init(state: .terminating(.init(
-          consumers: [],
+        self = .init(state: .terminating(.init(
+          consumers: Consumers(),
           terminationReason: terminationReason
         )))
 
       default:
-        unsafe self = .init(state: .draining(.init(
+        self = .init(state: .draining(.init(
           buffer: idle.buffer,
           terminationReason: terminationReason
         )))
@@ -511,11 +504,11 @@ extension _AsyncStreamStorage.StateMachine {
       )
 
     case .waiting(var waiting):
-      unsafe self = .init(state: .terminating(.init(
+      self = .init(state: .terminating(.init(
         consumers: waiting.consumers,
         terminationReason: terminationReason
       )))
-      return unsafe .finalize(
+      return .finalize(
         terminationHandler: waiting.terminationHandler.take()
       )
 
@@ -523,43 +516,43 @@ extension _AsyncStreamStorage.StateMachine {
       if case .cancelled = draining.terminationReason {
         draining.terminationReason = terminationReason
       }
-      unsafe self = .init(state: .draining(draining))
+      self = .init(state: .draining(draining))
       return .none
 
     case .terminating(var terminating):
-      if case .cancelled = unsafe terminating.terminationReason {
-        unsafe terminating.terminationReason = terminationReason
+      if case .cancelled = terminating.terminationReason {
+        terminating.terminationReason = terminationReason
       }
-      unsafe self = .init(state: .terminating(terminating))
+      self = .init(state: .terminating(terminating))
       return .none
 
     case .terminated(let terminated):
-      unsafe self = .init(state: .terminated(terminated))
+      self = .init(state: .terminated(terminated))
       return .none
     }
   }
 
-  mutating func finalize() -> FinalizeAction {
-    switch unsafe consume self.state {
+  mutating func finalize() -> sending FinalizeAction {
+    switch consume self.state {
     case .idle(let idle):
-      unsafe self = .init(state: .idle(idle))
-      return unsafe .none
+      self = .init(state: .idle(idle))
+      return .none
 
     case .waiting(let waiting):
-      unsafe self = .init(state: .waiting(waiting))
-      return unsafe .none
+      self = .init(state: .waiting(waiting))
+      return .none
 
     case .draining(var draining):
       if case .cancelled = draining.terminationReason {
         draining.terminationReason = .finished(nil)
       }
-      unsafe self = .init(state: .draining(draining))
-      return unsafe .none
+      self = .init(state: .draining(draining))
+      return .none
 
     case .terminating(var terminating):
       let failure: Failure?
 
-      switch unsafe terminating.terminationReason {
+      switch terminating.terminationReason {
       case .finished(let withFailure):
         failure = withFailure
 
@@ -567,15 +560,15 @@ extension _AsyncStreamStorage.StateMachine {
         failure = nil
       }
 
-      if unsafe terminating.consumers.isEmpty {
-        unsafe self = .init(state: .terminated(.init(
+      if terminating.consumers.isEmpty {
+        self = .init(state: .terminated(.init(
           failure: failure,
           terminationHandler: terminating.terminationHandler.take()
         )))
-        return unsafe .none
+        return .none
 
       } else {
-        unsafe self = .init(state: .terminated(.init(
+        self = .init(state: .terminated(.init(
           terminationHandler: terminating.terminationHandler.take()
         )))
         return unsafe .resume(
@@ -585,8 +578,8 @@ extension _AsyncStreamStorage.StateMachine {
       }
 
     case .terminated(let terminated):
-      unsafe self = .init(state: .terminated(terminated))
-      return unsafe .none
+      self = .init(state: .terminated(terminated))
+      return .none
     }
   }
 }
@@ -608,14 +601,15 @@ extension _AsyncStreamStorage {
     withExtendedLifetime(previous) {}
   }
 
-  func yield(_ value: consuming sending Element) -> Continuation.YieldResult {
-    unsafe _lock(self.lock)
-    let action = unsafe self.stateMachine.yield(value)
-    unsafe _unlock(self.lock)
+  func yield(_ value: consuming sending Element) -> sending Continuation.YieldResult {
+    var value = Disconnected(Optional(value))
+    let action = withLock { state in
+      return state.yield(value.exchange(newValue: nil)!)
+    }
 
-    switch unsafe consume action {
+    switch consume action {
     case .resume(let consumer, let disconnectedElement, let disconnectedYieldResult):
-      unsafe consumer.resume(returning: .success(disconnectedElement.consume()))
+      consumer.resume(returning: .success(disconnectedElement.consume()))
       return disconnectedYieldResult.consume()
 
     case .none(let yieldResult):
@@ -624,26 +618,27 @@ extension _AsyncStreamStorage {
   }
 
   func next(_ consumer: consuming StateMachine.Consumer) {
+    var consumer = Optional(consumer)
     let action = withLock { state in
-      return unsafe state.next(consumer)
+      return state.next(consumer.take()!)
     }
 
-    switch unsafe consume action {
+    switch consume action {
     case .resume(let consumer, let element):
-      unsafe consumer.resume(returning: .success(element))
+      consumer.resume(returning: .success(element))
 
     case .throw(let consumer, let failure):
-      unsafe consumer.resume(returning: .failure(failure))
+      consumer.resume(returning: .failure(failure))
 
     case .none:
       return
     }
   }
 
-  nonisolated(nonsending) func next() async throws(Failure) -> Element? {
+  nonisolated(nonsending) func next() async throws(Failure) -> sending Element? {
     return try await withTaskCancellationHandler {
-      return unsafe await withUnsafeContinuation { consumer in
-        unsafe self.next(consumer)
+      return await withContinuation { consumer in
+        self.next(consumer)
       }
     } onCancel: {
       self.terminate(.cancelled)
@@ -657,23 +652,23 @@ extension _AsyncStreamStorage {
 
     guard
       case .finalize(let terminationHandler) = consume terminateAction
-        else { return }
+    else { return }
 
     terminationHandler?(terminationReason)
 
     let finalizeAction = withLock { state in
-      return unsafe state.finalize()
+      return state.finalize()
     }
 
-    switch unsafe consume finalizeAction {
+    switch consume finalizeAction {
     case .resume(var consumers, let failure):
       if let failure {
-        let consumer = unsafe consumers.removeFirst()
-        unsafe consumer.resume(returning: .failure(failure))
+        let consumer = consumers.removeFirst()
+        consumer.resume(returning: .failure(failure))
       }
 
-      while let consumer = unsafe consumers.popFirst() {
-        unsafe consumer.resume(returning: .success(nil))
+      while let consumer = consumers.popFirst() {
+        consumer.resume(returning: .success(nil))
       }
 
     case .none:
@@ -683,15 +678,10 @@ extension _AsyncStreamStorage {
 }
 
 extension _AsyncStreamStorage {
-  @safe
   private func withLock<Value: ~Copyable>(
-    _ body: (inout StateMachine) -> Value
-  ) -> Value {
-    unsafe _lock(self.lock)
-
-    defer { unsafe _unlock(self.lock) }
-
-    return body(&self.stateMachine)
+    _ body: (inout StateMachine) -> sending Value
+  ) -> sending Value {
+    return self.stateMachine.withLock(body)
   }
 }
 
@@ -784,42 +774,5 @@ extension _UnfoldingStorage {
     defer { unsafe _unlock(self.lock) }
 
     return body(&self.state)
-  }
-}
-
-struct Disconnected<Value: ~Copyable>: ~Copyable, Sendable {
-  private nonisolated(unsafe) var _value: Value
-
-  init(_ value: consuming sending Value) {
-    unsafe self._value = value
-  }
-
-  consuming func consume() -> sending Value {
-    let value = unsafe consume _value
-    return value
-  }
-
-  @discardableResult
-  mutating func exchange(
-    newValue: consuming sending Value
-  ) -> sending Value {
-    let old = unsafe consume _value
-    self = Disconnected(newValue)
-    return old
-  }
-
-  mutating func withValue<Return: ~Copyable, Failure>(
-    body: (inout sending Value) throws(Failure) -> Return
-  ) throws(Failure) -> Return {
-    var value = unsafe consume _value
-    let result: Return
-    do throws(Failure) {
-      result = try body(&value)
-    } catch {
-      self = Disconnected(value)
-      throw error
-    }
-    self = Disconnected(value)
-    return result
   }
 }

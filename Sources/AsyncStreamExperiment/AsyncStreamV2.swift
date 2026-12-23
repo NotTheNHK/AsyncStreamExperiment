@@ -81,7 +81,7 @@ public struct AsyncStreamV2<Element> {
   }
 
   public init(
-    unfolding produce: nonisolated(nonsending) @escaping @Sendable () async -> Element?,
+    unfolding produce: nonisolated(nonsending) @escaping @Sendable () async -> sending Element?,
     onCancel: sending (() -> Void)? = nil
   ) {
     let _unfoldingStorage = _UnfoldingStorage(

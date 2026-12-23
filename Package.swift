@@ -6,18 +6,18 @@ import PackageDescription
 let package = Package(
   name: "AsyncStreamExperiment",
   platforms: [
-    .macOS(.v26)
+    .macOS(.v27)
   ],
   products: [
     .library(
       name: "AsyncStreamExperiment",
       targets: ["AsyncStreamExperiment"]
-    ),
+    )
   ],
   dependencies: [
     .package(
       url: "https://github.com/apple/swift-collections.git",
-      .upToNextMinor(from: "1.4.0")
+      .upToNextMajor(from: "1.7.0")
     )
   ],
   targets: [
@@ -33,6 +33,6 @@ let package = Package(
     .testTarget(
       name: "AsyncStreamExperimentTests",
       dependencies: ["AsyncStreamExperiment"]
-    ),
+    )
   ]
 )
